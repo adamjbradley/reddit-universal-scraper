@@ -40,6 +40,22 @@ app.add_middleware(
 )
 
 
+@app.on_event("startup")
+def _prewarm_semantic_matrix():
+    """Warm the embedding matrix so the first semantic_search isn't a cold load.
+
+    Covers ~1.1M posts x 1024-d (~4.6 GB) and takes minutes from scratch; doing it
+    here keeps callers (MCP tools, dashboards) inside their own timeouts. Set
+    EMBED_PREWARM=0 to disable.
+    """
+    try:
+        from analytics.embeddings import prewarm_matrix
+        if prewarm_matrix() is not None:
+            print("  prewarming embedding matrix in background")
+    except Exception as exc:  # never block startup on this
+        print(f"  embedding prewarm skipped: {exc}")
+
+
 # --- HEALTH & INFO ---
 
 @app.get("/", tags=["Info"])

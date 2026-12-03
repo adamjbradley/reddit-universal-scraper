@@ -8,10 +8,16 @@ Switching backend changes the vector dimension, so embed_backfill detects a mode
 change and re-embeds everything (the Voyage free tier easily absorbs it).
 """
 import os
+import threading
 
 import numpy as np
 
 from export.database import get_connection
+
+try:
+    from analytics import vector_index
+except Exception:  # pragma: no cover - namespace/import quirks
+    vector_index = None
 
 _VOYAGE_KEY = os.getenv("VOYAGE_API_KEY", "").strip()
 _USE_VOYAGE = bool(_VOYAGE_KEY)
@@ -21,16 +27,28 @@ _VOYAGE_MODEL = "voyage-finance-2"
 _FE_MODEL = os.getenv("EMBED_MODEL", "BAAI/bge-small-en-v1.5")
 _CACHE_DIR = "/app/data/models"
 
+# TEI (text-embeddings-inference): GPU server running the SAME gte-large model.
+# Set TEI_URL (e.g. http://tei:80) to activate; Voyage still takes precedence.
+_TEI_URL = os.getenv("TEI_URL", "").strip().rstrip("/")
+_USE_TEI = bool(_TEI_URL) and not _USE_VOYAGE
+_TEI_DIM = int(os.getenv("TEI_DIM", "1024"))  # thenlper/gte-large
+
 _MODEL = None
 
 
 def active_model():
-    return _VOYAGE_MODEL if _USE_VOYAGE else _FE_MODEL
+    if _USE_VOYAGE:
+        return _VOYAGE_MODEL
+    if _USE_TEI:
+        return f"tei:{_FE_MODEL}"
+    return _FE_MODEL
 
 
 def _active_dim():
     if _USE_VOYAGE:
         return 1024
+    if _USE_TEI:
+        return _TEI_DIM
     try:
         from fastembed import TextEmbedding
         for m in TextEmbedding.list_supported_models():
@@ -66,10 +84,26 @@ def _voyage_embed(texts, input_type):
     return out
 
 
+def _tei_embed(texts):
+    import requests
+    out = []
+    for i in range(0, len(texts), 128):
+        r = requests.post(
+            f"{_TEI_URL}/embed",
+            json={"inputs": texts[i:i + 128], "truncate": True},
+            timeout=120,
+        )
+        r.raise_for_status()
+        out.extend(np.asarray(v, dtype=np.float32) for v in r.json())
+    return out
+
+
 def _embed(texts, input_type="document"):
     texts = list(texts)
     if _USE_VOYAGE:
         return _voyage_embed(texts, input_type)
+    if _USE_TEI:
+        return _tei_embed(texts)
     return [np.asarray(v, dtype=np.float32) for v in _fe().embed(texts)]
 
 
@@ -120,18 +154,95 @@ def embed_backfill(batch=128):
     return {"embedded": total, "model": active_model()}
 
 
-def _load_matrix():
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT post_id, embedding FROM post_embeddings")
-    ids, mat = [], []
-    for r in cur.fetchall():
-        ids.append(r["post_id"])
-        mat.append(_from_blob(r["embedding"]))
-    conn.close()
-    if not ids:
-        return [], None
-    return ids, np.vstack(mat)
+_MATRIX_CACHE = None      # dict: ids, mat, filled, max_rowid, dim — see _load_matrix
+_MATRIX_LOCK = threading.Lock()
+
+
+def _matrix_stats(cur):
+    return cur.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM post_embeddings").fetchone()
+
+
+def _empty_cache(dim=0):
+    return {"ids": [], "mat": None, "filled": 0, "max_rowid": 0, "dim": dim}
+
+
+def _load_matrix(force=False):
+    """All embeddings as one float32 matrix, cached per process, grown in place.
+
+    The table is ~1.1M rows x 1024-d (~4.6 GB). Reading it on every call made
+    semantic_search take minutes and blow past callers' timeouts. Caching it is
+    not enough on its own: the scheduler keeps embedding new posts, so keying on
+    row count would invalidate constantly and reload all 4.6 GB every few
+    minutes. Instead the matrix is over-allocated and topped up incrementally —
+    only rows with rowid > the cached watermark are fetched, so steady state is
+    a few inserts, not a full rescan. Rows stream into the preallocated array;
+    collecting them in a list first would double peak memory to ~9 GB.
+    """
+    global _MATRIX_CACHE
+    with _MATRIX_LOCK:
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            count, _ = _matrix_stats(cur)
+            cache = None if force else _MATRIX_CACHE
+
+            if cache is not None:
+                if count < cache["filled"]:
+                    cache = None                      # rows removed / model reset
+                elif count == cache["filled"]:
+                    return cache["ids"][:cache["filled"]], cache["mat"][:cache["filled"]]
+
+            if cache is None:
+                if not count:
+                    _MATRIX_CACHE = _empty_cache()
+                    return [], None
+                first = cur.execute("SELECT embedding FROM post_embeddings LIMIT 1").fetchone()
+                dim = _from_blob(first["embedding"]).shape[0]
+                cap = int(count * 1.10) + 1000        # headroom for new posts
+                cache = {"ids": [None] * cap,
+                         "mat": np.empty((cap, dim), dtype=np.float32),
+                         "filled": 0, "max_rowid": 0, "dim": dim}
+                rows = cur.execute("SELECT rowid, post_id, embedding FROM post_embeddings "
+                                   "ORDER BY rowid")
+            else:
+                rows = cur.execute("SELECT rowid, post_id, embedding FROM post_embeddings "
+                                   "WHERE rowid > ? ORDER BY rowid", (cache["max_rowid"],))
+
+            for rid, pid, blob in rows:
+                vec = _from_blob(blob)
+                if vec.shape[0] != cache["dim"]:
+                    continue                          # mixed dims mid-backfill
+                if cache["filled"] >= cache["mat"].shape[0]:
+                    newcap = max(cache["mat"].shape[0] * 2, cache["filled"] + 1)
+                    bigger = np.empty((newcap, cache["dim"]), dtype=np.float32)
+                    bigger[:cache["filled"]] = cache["mat"][:cache["filled"]]
+                    cache["mat"] = bigger
+                    cache["ids"].extend([None] * (newcap - len(cache["ids"])))
+                i = cache["filled"]
+                cache["mat"][i] = vec
+                cache["ids"][i] = pid
+                cache["filled"] = i + 1
+                cache["max_rowid"] = rid
+
+            _MATRIX_CACHE = cache
+            return cache["ids"][:cache["filled"]], cache["mat"][:cache["filled"]]
+        finally:
+            conn.close()
+
+
+def prewarm_matrix():
+    """Warm the search index in the background so the first query isn't a cold load.
+
+    Prefers the FAISS index (loads a ~1.1 GB quantised index) and only falls back to
+    the full matrix when FAISS is unavailable. Disable with EMBED_PREWARM=0.
+    """
+    if os.getenv("EMBED_PREWARM", "1") == "0":
+        return None
+    if vector_index is not None and vector_index.available():
+        return vector_index.prewarm()
+    t = threading.Thread(target=lambda: _load_matrix(), name="embed-prewarm", daemon=True)
+    t.start()
+    return t
 
 
 def _topk(qvec, ids, M, k, exclude=None):
@@ -165,23 +276,35 @@ def _fetch_posts(pairs):
 
 
 def semantic_search(query, k=10):
+    qv = _embed([query], input_type="query")[0]
+    if vector_index is not None and vector_index.available():
+        try:
+            pairs = vector_index.search(qv, k)
+            return {"query": query, "model": active_model(), "results": _fetch_posts(pairs)}
+        except BaseException as e:
+            print(f"  faiss search failed ({type(e).__name__}: {e}); matrix fallback")
     ids, M = _load_matrix()
     if not ids:
         return {"query": query, "results": [], "model": active_model()}
-    qv = _embed([query], input_type="query")[0]
     return {"query": query, "model": active_model(), "results": _fetch_posts(_topk(qv, ids, M, k))}
 
 
 def similar_posts(post_id, k=10):
-    ids, M = _load_matrix()
-    if not ids:
-        return {"post_id": post_id, "results": []}
     conn = get_connection()
     row = conn.execute("SELECT embedding FROM post_embeddings WHERE post_id=?", (post_id,)).fetchone()
     conn.close()
     if not row:
         return {"post_id": post_id, "results": [], "error": "post not embedded"}
     qv = _from_blob(row["embedding"])
+    if vector_index is not None and vector_index.available():
+        try:
+            pairs = vector_index.search(qv, k, exclude=post_id)
+            return {"post_id": post_id, "results": _fetch_posts(pairs)}
+        except BaseException as e:
+            print(f"  faiss search failed ({type(e).__name__}: {e}); matrix fallback")
+    ids, M = _load_matrix()
+    if not ids:
+        return {"post_id": post_id, "results": []}
     return {"post_id": post_id, "results": _fetch_posts(_topk(qv, ids, M, k, exclude=post_id))}
 
 
@@ -198,16 +321,26 @@ def summarize_ticker(ticker, window_days=7, k=15):
     conn.close()
     if not candidate:
         return {"ticker": t, "window_days": window_days, "posts": []}
-    ids, M = _load_matrix()
-    if not ids:
-        return {"ticker": t, "window_days": window_days, "posts": []}
-    mask = [i for i, pid in enumerate(ids) if pid in candidate]
-    if not mask:
-        return {"ticker": t, "window_days": window_days, "posts": []}
-    sub_ids = [ids[i] for i in mask]
-    sub_M = M[mask]
     qv = _embed([f"{t} stock bull case bear case price target catalyst earnings"], input_type="query")[0]
-    pairs = _topk(qv, sub_ids, sub_M, k)
+    # Fetch only the candidate vectors — masking the full matrix (~4.6 GB) to score a
+    # few hundred posts was the expensive part of this endpoint.
+    sub_ids, vecs = [], []
+    cand = list(candidate)
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        for i in range(0, len(cand), 900):
+            chunk = cand[i:i + 900]
+            sql = ("SELECT post_id, embedding FROM post_embeddings WHERE post_id IN (%s)"
+                   % ",".join("?" * len(chunk)))
+            for r in cur.execute(sql, chunk):
+                sub_ids.append(r["post_id"])
+                vecs.append(_from_blob(r["embedding"]))
+    finally:
+        conn.close()
+    if not sub_ids:
+        return {"ticker": t, "window_days": window_days, "posts": []}
+    pairs = _topk(qv, sub_ids, np.vstack(vecs), k)
     conn = get_connection()
     cur = conn.cursor()
     posts = []

@@ -31,3 +31,6 @@ vaderSentiment
 networkx
 fastembed
 
+# Vector search (ANN index over post embeddings)
+faiss-cpu
+
